@@ -15,6 +15,8 @@ constexpr std::uintptr_t kLookup = 0x0E8C90;
 constexpr std::uintptr_t kMinimapCall = 0x7664DC;
 constexpr std::uintptr_t kCollision = 0x0EE770;
 constexpr std::uintptr_t kScoring = 0x0E8070;
+constexpr std::uintptr_t kCarUpdate = 0x170340;
+constexpr std::uintptr_t kWreckFeed = 0x0E87A0;
 
 constexpr std::uintptr_t kParticipants = 0x1BA2828;
 constexpr std::uintptr_t kCars = 0x1BA29B0;
@@ -42,6 +44,7 @@ bool Supported(std::uintptr_t base);
 bool VerifyCode(std::uintptr_t base);
 bool VerifyMenuCode(std::uintptr_t base); // Optional screen detection.
 bool VerifyMinimapCode(std::uintptr_t base); // Optional minimap markers.
+bool VerifyClientCode(std::uintptr_t base); // Optional hit detection for online clients.
 PostRaceStage ReadPostRace(std::uintptr_t base, std::uintptr_t vm);
 // Refreshes positions and statuses from the participant list after the HUD stops updating.
 void RefreshResults(std::uintptr_t base, RaceResult& result);
@@ -55,6 +58,9 @@ std::vector<Hit> DecodeCollision(std::uintptr_t event);
 // Glancing contacts that cause damage without counting as hits for rival selection.
 std::vector<Hit> DecodeContactDamage(std::uintptr_t event);
 bool DecodeScoring(std::uintptr_t event, Hit& hit);
+// Contacts between this car and another car that involve the local driver.
+std::vector<Contact> ReadContacts(std::uintptr_t base, std::uintptr_t car, int local);
+bool DecodeWreck(std::uintptr_t type, std::uintptr_t attacker, std::uintptr_t victim, Hit& hit);
 
 struct MarkerContext {
     bool active = false;

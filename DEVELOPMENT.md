@@ -58,6 +58,14 @@ These files are shared interfaces. Other mods that include the same files work a
 | `src/mod_notice_layout.h` | Placement of each mod's startup notice |
 | `src/mod_hook_lock.h` | A lock held while installing hooks on functions that several mods hook |
 
+## Hit detection
+
+Offline and when hosting, hits come from the game's collision events. A hit counts when the attacking car's momentum is at least 2.5 and the victim takes damage.
+
+Online clients do not receive collision events, and the server only sends them scoring events for hits they deal. On a client, Racing Rivals reads the contacts of each car and pairs them with the health lost around that time. Wrecks come from the game's wreck feed.
+
+The racing mode is identified by the name of the game mode file, because every racing mode has the same id.
+
 ## Game updates
 
 Racing Rivals uses addresses for Steam build 27480312. After a game update, check these files:

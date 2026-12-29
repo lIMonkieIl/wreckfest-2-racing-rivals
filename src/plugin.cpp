@@ -54,6 +54,13 @@ struct Plugin {
     double lastUpdate = -100;
     double updateInterval = 1.0 / 60;
     std::vector<QueuedHit> events;
+    // Online client hit detection.
+    bool clientHooks = false;
+    bool clientRace = false;
+    ClientHits clientHits;
+    std::mutex contactMutex;
+    std::vector<Contact> contacts;
+    std::atomic<int> contactLocal{-1};
     std::deque<Notice> notices;
     double noticeStart = 0;
     std::string message;
@@ -115,6 +122,9 @@ EventFn originalCollision = nullptr;
 EventFn originalScoring = nullptr;
 HudFn originalMainMenu = nullptr;
 HudFn originalPostRace = nullptr;
+using CarFn = std::uintptr_t (*)(void*, void*, float, std::uintptr_t);
+CarFn originalCarUpdate = nullptr;
+EventFn originalWreckFeed = nullptr;
 
 template <class T> bool Read(std::uintptr_t address, T& out) {
     SIZE_T read = 0;
@@ -156,23 +166,44 @@ void CollectNotices(Plugin& p) {
 
 void ProcessEvents(Plugin& p) {
     const auto& race = p.tracker.Race();
+    std::vector<Contact> contacts;
+    if (p.clientHooks) {
+        std::lock_guard lock(p.contactMutex);
+        contacts.swap(p.contacts);
+    }
     if (race.replay) {
         p.events.clear();
         return;
     }
     auto events = std::move(p.events);
     p.events.clear();
-    if (!race.active || events.empty()) return;
+    if (!race.active) return;
+    std::vector<Hit> inferred;
+    if (p.clientRace) {
+        const bool seen = p.clientHits.Seen();
+        for (const auto& contact : contacts) p.clientHits.Observe(contact, race.time);
+        if (!seen && p.clientHits.Seen())
+            Log("First online client contact seen with driver %d.", contacts.front().other);
+        inferred = p.clientHits.Update(race);
+    }
+    if (events.empty() && inferred.empty()) return;
+    auto record = [&](const Hit& hit) {
+        p.tracker.Record(hit);
+        if (hit.count && race.phase >= 1 && race.phase <= 3 &&
+            (hit.attacker == race.local || hit.victim == race.local)) {
+            ++p.recordedHits;
+            if (p.recordedHits == 1)
+                Log("First local collision recorded: driver %d hit driver %d.", hit.attacker, hit.victim);
+        }
+    };
     p.tracker.BeginBatch();
-    for (const auto& e : events)
+    for (const auto& hit : inferred) record(hit);
+    for (auto& e : events)
         if (e.session == race.session && e.raceId == race.raceId) {
-            p.tracker.Record(e.hit);
-            if (e.hit.count && race.phase >= 1 && race.phase <= 3 &&
-                (e.hit.attacker == race.local || e.hit.victim == race.local)) {
-                ++p.recordedHits;
-                if (p.recordedHits == 1)
-                    Log("First local collision recorded: driver %d hit driver %d.", e.hit.attacker, e.hit.victim);
-            }
+            if (p.clientRace && e.hit.damageKind == DamageKind::Credit &&
+                !p.clientHits.Scoring(e.hit, race.local, race.time))
+                continue;
+            record(e.hit);
         }
     p.tracker.EndBatch();
 }
@@ -220,11 +251,21 @@ void ApplySnapshot(Plugin& p, const Snapshot& snapshot) {
         p.recordedHits = 0;
         p.loggedRivals.clear();
         p.loggedDisplay = -1;
+        p.clientHits.Reset();
+        p.clientRace = p.clientHooks && snapshot.online && game::IsRemoteClient(p.base);
+        if (p.clientHooks) {
+            std::lock_guard lock(p.contactMutex);
+            p.contacts.clear();
+        }
     }
+    if (!p.tracker.Race().active) p.clientRace = false;
+    p.contactLocal.store(p.clientRace && !p.tracker.Race().replay ? p.tracker.Race().local : -1,
+                         std::memory_order_relaxed);
     ProcessEvents(p);
     CollectNotices(p);
     if (p.tracker.Race().active && (!wasActive || before != p.tracker.Generation())) {
-        Log("Race started: mode %d, %s.", snapshot.mode, snapshot.online ? "online" : "offline");
+        Log("Race started: mode %d, %s.", snapshot.mode,
+            p.clientRace ? "online client" : snapshot.online ? "online" : "offline");
         int drivers = 0, visible = 0;
         for (int i = 0; i < kDrivers; ++i) {
             if (!snapshot.drivers[i].present) continue;
@@ -262,6 +303,10 @@ void ApplyConfig(Plugin& p, const Config& config) {
         if (NativeSettingsAvailable(p)) p.menuOpen = false;
     }
     if (wasEnabled != enabled) Log("Racing Rivals %s.", enabled ? "enabled" : "disabled");
+    if (!p.tracker.Race().active) {
+        p.clientRace = false;
+        p.contactLocal.store(-1, std::memory_order_relaxed);
+    }
     if (!p.test) game::minimapContext.mask.store(p.tracker.MinimapMask(), std::memory_order_relaxed);
     CollectNotices(p);
 }
@@ -373,6 +418,43 @@ std::uintptr_t HookScoring(void* self, void* event, std::uintptr_t c, std::uintp
         }
     } catch (...) {}
     return originalScoring(self, event, c, d);
+}
+
+std::uintptr_t HookCarUpdate(void* car, void* tick, float step, std::uintptr_t d) {
+    try {
+        if (plugin && car) {
+            auto& p = *plugin;
+            const int local = p.contactLocal.load(std::memory_order_relaxed);
+            if (local >= 0) {
+                const auto found = game::ReadContacts(p.base, reinterpret_cast<std::uintptr_t>(car), local);
+                if (!found.empty()) {
+                    std::lock_guard lock(p.contactMutex);
+                    for (const auto& contact : found) {
+                        if (p.contacts.size() >= 512) break;
+                        p.contacts.push_back(contact);
+                    }
+                }
+            }
+        }
+    } catch (...) {}
+    return originalCarUpdate(car, tick, step, d);
+}
+
+std::uintptr_t HookWreckFeed(void* self, void* type, std::uintptr_t attacker, std::uintptr_t victim) {
+    try {
+        if (plugin) {
+            auto& p = *plugin;
+            std::uintptr_t manager = 0;
+            Hit hit;
+            if (Read(p.base + game::kParticipants, manager) && manager &&
+                reinterpret_cast<std::uintptr_t>(self) == manager + 0x148 && game::IsRemoteClient(p.base) &&
+                game::DecodeWreck(reinterpret_cast<std::uintptr_t>(type), attacker, victim, hit)) {
+                std::lock_guard lock(p.mutex);
+                Queue(p, hit);
+            }
+        }
+    } catch (...) {}
+    return originalWreckFeed(self, type, attacker, victim);
 }
 
 std::uintptr_t HookMainMenu(void* view, std::uintptr_t a, std::uintptr_t b, std::uintptr_t c) {
@@ -584,6 +666,21 @@ bool InstallGame() {
     Log("Game hooks installed. Native rival markers enabled.");
     const bool minimap = game::VerifyMinimapCode(p.base) && PatchCall(p.base, game::kMinimapCall);
     Log(minimap ? "Minimap rival markers enabled." : "Minimap rival markers unavailable.");
+
+    if (game::VerifyClientCode(p.base)) {
+        std::vector<void*> client;
+        bool installed = AddHook(game::kCarUpdate, reinterpret_cast<void*>(HookCarUpdate), originalCarUpdate, client) &&
+                         AddHook(game::kWreckFeed, reinterpret_cast<void*>(HookWreckFeed), originalWreckFeed, client) &&
+                         MH_ApplyQueued() == MH_OK;
+        if (!installed) {
+            for (void* hook : client) {
+                MH_DisableHook(hook);
+                MH_RemoveHook(hook);
+            }
+        }
+        p.clientHooks = installed;
+    }
+    Log(p.clientHooks ? "Online client hit detection enabled." : "Online client hit detection unavailable.");
 
     if (game::VerifyMenuCode(p.base)) {
         std::vector<void*> screens;

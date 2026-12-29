@@ -1,6 +1,6 @@
 # Racing Rivals for Wreckfest 2
 
-Version 1.0.0
+Version 1.0.1
 
 Racing Rivals is an unofficial in-game plugin. It marks rival drivers during normal races, both online and offline. You can choose your own rivals, and the mod also picks rivals automatically from the drivers you fight with. Rivals are shown with the game's own rival markers above their cars and on the minimap, and a rival panel tracks each one.
 

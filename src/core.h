@@ -82,6 +82,7 @@ enum class DamageKind {
     None,    // The event carries no damage information.
     Exact,   // damage is a percentage of the victim's full health.
     Credit,  // Infer damage from the victim's health loss around this event.
+    Estimated, // damage is an estimated percentage of the victim's full health.
 };
 
 struct Hit {
@@ -92,6 +93,55 @@ struct Hit {
     bool count = true; // False when this event only identifies who wrecked a car or reports damage.
     DamageKind damageKind = DamageKind::None;
     float damage = 0;
+    bool remainder = false; // More damage from the previous estimated hit between these drivers.
+};
+
+// A physics contact between the local car and another driver, seen by an online client.
+struct Contact {
+    int other = -1;
+    float momentum = 0;    // The other driver's speed into the local car.
+    float ownMomentum = 0; // The local driver's speed into the other car.
+};
+
+// Online clients only receive scoring events for hits they deal. This turns the
+// client's own car contacts and the health lost around them into hits.
+class ClientHits {
+public:
+    void Reset();
+    void Observe(const Contact& contact, int time);
+    // Returns the hits inferred from this snapshot.
+    std::vector<Hit> Update(const Snapshot& snapshot);
+    // Adjusts a scoring event received by the client. Returns false to drop it.
+    bool Scoring(Hit& hit, int local, int time);
+    bool Seen() const { return seen_; }
+
+private:
+    struct Crash {
+        bool contact = false;
+        int contactAt = 0;
+        float momentum = 0;
+        bool pending = false;
+        int pendingAt = 0;
+        float damage = 0;
+        bool counted = true;
+        bool hit = false;
+        int hitAt = 0;
+        float hitMomentum = 0;
+        bool scored = false; // The previous hit came from a scoring event.
+    };
+    struct Side {
+        std::array<Crash, kDrivers> crashes{};
+    };
+    void Start(Crash& crash, float damage, int time);
+    void Attach(Side& side, int other, float damage, int time, std::vector<Hit>& out, bool received, int local);
+    void Flush(Side& side, int time, std::vector<Hit>& out, bool received, int local);
+
+    Side received_, dealt_;
+    std::array<float, kDrivers> health_{};
+    std::array<float, kDrivers> early_{};
+    std::array<int, kDrivers> earlyAt_{};
+    bool seen_ = false;
+    bool started_ = false;
 };
 
 struct Notice {
@@ -196,6 +246,7 @@ private:
     struct Credit {
         int index = -1; // The other driver involved.
         int until = 0;
+        bool beforeSelection = false; // The hit happened before this driver became a rival.
     };
     struct Automatic {
         int index;
@@ -208,7 +259,7 @@ private:
     void ResetRace();
     void SelectAutomatic();
     void TrackHealth();
-    void CreditDamage(int victim, int other, float amount, bool estimated);
+    void CreditDamage(int victim, int other, float amount, bool estimated, bool countToward = true);
     void Complete();
     float Score(int index) const;
     bool Eligible(int index) const;
@@ -217,7 +268,10 @@ private:
     Config config_;
     Snapshot race_;
     std::array<Slot, kDrivers> slots_{};
-    std::array<Credit, kDrivers> credits_{}; // Indexed by the victim.
+    std::array<Credit, kDrivers> credits_{};
+    // Whether the latest estimated hit with each driver came before they became a rival.
+    std::array<bool, kDrivers> earlyReceived_{};
+    std::array<bool, kDrivers> earlyDealt_{}; // Indexed by the victim.
     std::vector<std::string> manual_;
     std::vector<Automatic> automatic_;
     std::vector<Notice> notices_;

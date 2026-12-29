@@ -61,6 +61,8 @@ Tracker::Tracker(const Config& config) : config_(config) { Normalize(config_); }
 void Tracker::ResetRace() {
     slots_ = {};
     credits_ = {};
+    earlyReceived_ = {};
+    earlyDealt_ = {};
     automatic_.clear();
     notices_.clear();
     ++generation_;
@@ -165,7 +167,7 @@ void Tracker::TrackHealth() {
         if (s.health >= 0 && d.health < s.health) {
             const float loss = (s.health - d.health) * 100.0f;
             if (credit.index >= 0) {
-                CreditDamage(i, credit.index, loss, true);
+                CreditDamage(i, credit.index, loss, true, !credit.beforeSelection);
             } else {
                 if (race_.time - s.pendingAt > kEarlyMs || race_.time < s.pendingAt) s.pendingLoss = 0;
                 s.pendingLoss += loss;
@@ -176,18 +178,20 @@ void Tracker::TrackHealth() {
     }
 }
 
-void Tracker::CreditDamage(int victim, int other, float amount, bool estimated) {
+void Tracker::CreditDamage(int victim, int other, float amount, bool estimated, bool countToward) {
     if (!ValidIndex(other) || !std::isfinite(amount) || amount <= 0) return;
     amount = std::min(amount, 100.0f);
     auto& s = slots_[other];
     s.estimated = s.estimated || estimated;
     if (victim == race_.local) {
         s.receivedDamage += amount;
+        if (!countToward) return;
         for (auto& a : automatic_)
             if (a.index == other) a.taken += amount;
         return;
     }
     s.dealtDamage += amount;
+    if (!countToward) return;
     for (auto& a : automatic_)
         if (a.index == other) a.progress += amount;
 }
@@ -257,15 +261,22 @@ void Tracker::Record(const Hit& hit) {
         for (auto& a : automatic_)
             if (a.index == other) a.wreckedPlayer = true;
     }
+    // Damage from the hit that selects a rival does not count toward completion or failure.
+    const bool selected = std::any_of(automatic_.begin(), automatic_.end(),
+                                      [other](const Automatic& a) { return a.index == other; });
     if (hit.damageKind == DamageKind::Exact) {
         CreditDamage(hit.victim, other, hit.damage, false);
+    } else if (hit.damageKind == DamageKind::Estimated) {
+        auto& early = (hit.victim == local ? earlyReceived_ : earlyDealt_)[other];
+        if (!hit.remainder) early = !selected;
+        CreditDamage(hit.victim, other, hit.damage, true, !early);
     } else if (hit.damageKind == DamageKind::Credit) {
         auto& v = slots_[hit.victim];
         if (race_.drivers[hit.victim].health < 0) {
             // Without health information, approximate from the reported hit strength.
             CreditDamage(hit.victim, other, 3.0f * std::clamp(hit.weight, 1.0f, 4.0f), true);
         } else {
-            credits_[hit.victim] = {other, race_.time + kCreditMs};
+            credits_[hit.victim] = {other, race_.time + kCreditMs, !selected};
             if (v.pendingLoss > 0 && race_.time >= v.pendingAt && race_.time - v.pendingAt <= kEarlyMs)
                 CreditDamage(hit.victim, other, v.pendingLoss, true);
             v.pendingLoss = 0;
@@ -585,6 +596,177 @@ int Tracker::Adjacent(int direction) const {
             best = i;
     }
     return best;
+}
+
+namespace {
+constexpr float kHitMomentum = 2.5f; // The game's own threshold for a scoring hit.
+constexpr int kContactMs = 1000;     // Health lost up to this long after a contact belongs to it.
+constexpr int kSettleMs = 200;       // Health lost in this time is gathered into one hit.
+constexpr int kRepeatMs = 600;       // A weaker contact this soon after a hit is the same crash.
+bool Within(int now, int then, int span) { return now >= then && now - then <= span; }
+}
+
+void ClientHits::Reset() { *this = {}; }
+
+void ClientHits::Observe(const Contact& contact, int time) {
+    if (!ValidIndex(contact.other)) return;
+    seen_ = true;
+    auto note = [&](Crash& crash, float momentum) {
+        if (!std::isfinite(momentum)) return;
+        if (!crash.contact || !Within(time, crash.contactAt, kContactMs) || momentum >= crash.momentum) {
+            crash.momentum = momentum;
+            crash.contactAt = time;
+        }
+        crash.contact = true;
+        if (crash.pending && momentum >= kHitMomentum) crash.counted = true;
+    };
+    note(received_.crashes[contact.other], contact.momentum);
+    note(dealt_.crashes[contact.other], contact.ownMomentum);
+}
+
+void ClientHits::Start(Crash& crash, float damage, int time) {
+    crash.pending = true;
+    crash.pendingAt = time;
+    crash.damage = damage;
+    crash.counted = crash.momentum >= kHitMomentum;
+}
+
+void ClientHits::Attach(Side& side, int other, float damage, int time, std::vector<Hit>& out, bool received,
+                        int local) {
+    auto& crash = side.crashes[other];
+    if (crash.pending) {
+        crash.damage += damage;
+        return;
+    }
+    if (crash.scored && Within(time, crash.hitAt, kCreditMs)) return;
+    crash.scored = false;
+    if (crash.hit && Within(time, crash.hitAt, kRepeatMs) && crash.momentum <= crash.hitMomentum) {
+        // More damage from the same crash.
+        out.push_back({received ? other : local, received ? local : other, 0, false, false,
+                       DamageKind::Estimated, damage, true});
+        return;
+    }
+    Start(crash, damage, time);
+}
+
+void ClientHits::Flush(Side& side, int time, std::vector<Hit>& out, bool received, int local) {
+    for (int i = 0; i < kDrivers; ++i) {
+        auto& crash = side.crashes[i];
+        if (crash.contact && !Within(time, crash.contactAt, kContactMs)) crash.contact = false;
+        if (!crash.pending || (time >= crash.pendingAt && time - crash.pendingAt < kSettleMs)) continue;
+        crash.pending = false;
+        const float damage = std::min(crash.damage, 100.0f);
+        out.push_back({received ? i : local, received ? local : i, crash.counted ? damage : 0, false,
+                       crash.counted, DamageKind::Estimated, damage});
+        if (crash.counted) {
+            crash.hit = true;
+            crash.hitAt = time;
+            crash.hitMomentum = crash.momentum;
+        }
+        crash.contact = false;
+        crash.momentum = 0;
+        crash.damage = 0;
+    }
+}
+
+std::vector<Hit> ClientHits::Update(const Snapshot& s) {
+    std::vector<Hit> out;
+    if (!s.active || s.replay || !ValidIndex(s.local)) return out;
+    const int now = s.time;
+    const int local = s.local;
+    if (!started_) {
+        health_.fill(-1);
+        started_ = true;
+    }
+    auto recent = [&](const Crash& crash) { return crash.contact && Within(now, crash.contactAt, kContactMs); };
+
+    for (int i = 0; i < kDrivers; ++i) {
+        const auto& d = s.drivers[i];
+        if (!d.present) {
+            health_[i] = -1;
+            early_[i] = 0;
+            received_.crashes[i] = {};
+            dealt_.crashes[i] = {};
+            continue;
+        }
+        if (d.health < 0) {
+            health_[i] = -1;
+            continue;
+        }
+        float loss = health_[i] >= 0 && d.health < health_[i] ? (health_[i] - d.health) * 100.0f : 0;
+        if (loss < 0.01f) loss = 0;
+        health_[i] = d.health;
+        if (!Within(now, earlyAt_[i], kEarlyMs)) early_[i] = 0;
+        if (loss <= 0 && early_[i] <= 0) continue;
+
+        Side& side = i == local ? received_ : dealt_;
+        int other = -1;
+        if (i == local) {
+            for (int j = 0; j < kDrivers; ++j) {
+                const auto& crash = received_.crashes[j];
+                if (j == local || !s.drivers[j].present) continue;
+                if (crash.pending) {
+                    other = j;
+                    break;
+                }
+                const bool following = crash.hit && Within(now, crash.hitAt, kRepeatMs);
+                if (!recent(crash) && !following) continue;
+                if (other < 0 || crash.momentum > received_.crashes[other].momentum) other = j;
+            }
+        } else {
+            const auto& crash = dealt_.crashes[i];
+            if (crash.pending || recent(crash) || (crash.hit && Within(now, crash.hitAt, kRepeatMs))) other = i;
+        }
+        if (other < 0) {
+            if (loss > 0) {
+                early_[i] += loss;
+                earlyAt_[i] = now;
+            }
+            continue;
+        }
+        loss += early_[i];
+        early_[i] = 0;
+        Attach(side, other, loss, now, out, i == local, local);
+    }
+
+    // Without health information, a strong contact counts as a hit by itself.
+    auto fallback = [&](Side& side, int other, int victim) {
+        auto& crash = side.crashes[other];
+        if (s.drivers[victim].health >= 0 || !recent(crash) || crash.pending || crash.momentum < kHitMomentum)
+            return;
+        if (crash.hit && Within(now, crash.hitAt, kRepeatMs)) return;
+        if (crash.scored && Within(now, crash.hitAt, kCreditMs)) return;
+        Start(crash, 3.0f, now);
+    };
+    for (int i = 0; i < kDrivers; ++i) {
+        if (i == local || !s.drivers[i].present) continue;
+        fallback(received_, i, local);
+        fallback(dealt_, i, i);
+    }
+    Flush(received_, now, out, true, local);
+    Flush(dealt_, now, out, false, local);
+    return out;
+}
+
+bool ClientHits::Scoring(Hit& hit, int local, int time) {
+    if (!seen_) {
+        // Contacts have not been seen yet, so the scoring event is the only source.
+        const bool received = hit.victim == local;
+        if (received || hit.attacker == local) {
+            const int other = received ? hit.attacker : hit.victim;
+            if (ValidIndex(other)) {
+                auto& crash = (received ? received_ : dealt_).crashes[other];
+                crash.hit = true;
+                crash.hitAt = time;
+                crash.hitMomentum = 0;
+                crash.scored = true;
+            }
+        }
+        return true;
+    }
+    hit.count = false;
+    hit.damageKind = DamageKind::None;
+    return hit.wreck;
 }
 
 } // namespace rivals

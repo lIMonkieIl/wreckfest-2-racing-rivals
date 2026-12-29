@@ -108,6 +108,21 @@ bool VerifyMinimapCode(std::uintptr_t base) {
         Matches(base, 0x766A14, {0x41,0xFF,0xC4,0x41,0x83,0xFC,0x18});
 }
 
+bool VerifyClientCode(std::uintptr_t base) {
+    return Supported(base) &&
+        Matches(base, kCarUpdate, {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57,0x48}) &&
+        Matches(base, 0x1700A7, {0xE8,0xA4,0x22,0x13,0x00,0x48,0x8B,0x83,0x10,0xE5,0x9F,0x00}) &&
+        Matches(base, 0x2A23F7, {0x4D,0x8D,0xAE,0x90,0x02,0x9F,0x00,0x48,0xBF,0x89,0x88,0x88}) &&
+        Matches(base, 0x22BE20, {0x41,0x8B,0xC4,0x4C,0x69,0xF0,0xE0,0x01,0x00,0x00,0x41,0x0F}) &&
+        Matches(base, 0x22BEA1, {0x4D,0x8B,0x8C,0x36,0xC0,0x01,0x00,0x00,0x4D,0x8B,0x94,0x36}) &&
+        Matches(base, 0x2A2AED, {0xC5,0xFA,0x11,0x83,0x90,0x01,0x00,0x00,0xC5,0x92,0x59,0x85}) &&
+        Matches(base, 0x2A2B0B, {0xC5,0xFA,0x11,0x93,0x94,0x01,0x00,0x00,0xC5,0x7A,0x11,0x83}) &&
+        Matches(base, 0x2A28E4, {0xE8,0x17,0xF3,0xFF,0xFF,0x88,0x83,0xD8,0x01,0x00,0x00,0xC5}) &&
+        Matches(base, kWreckFeed, {0x4C,0x89,0x44,0x24,0x18,0x88,0x54,0x24,0x10,0x53,0x56,0x57}) &&
+        Matches(base, 0xE7DA0, {0x0F,0xB6,0x43,0x02,0x4C,0x8D,0x8C,0x24,0x80,0x00,0x00,0x00}) &&
+        Matches(base, 0xF12B0, {0x88,0x84,0x24,0x90,0x00,0x00,0x00,0x48,0x81,0xC1,0x48,0x01});
+}
+
 PostRaceStage ReadPostRace(std::uintptr_t base, std::uintptr_t vm) {
     std::uintptr_t vtable = 0, manager = 0;
     if (!Read(vm, vtable) || vtable != base + kPostRaceVtable) return PostRaceStage::None;
@@ -216,16 +231,14 @@ bool ReadRace(std::uintptr_t base, std::uintptr_t menu, Snapshot& out) {
     if (!Read(entry, modeObject) || !Read(entry + 8, id) || !Read(entry + 12, type)) return false;
     if (!modeObject || id != handle || type != 0x676D6465) return true;
     // The core mode only distinguishes racing (1) from derby (2).
-    // The specific mode is identified by the string referenced at +0x2D0.
+    // Every racing mode has the same id at +0x2D0, so the specific mode comes from
+    // the name of the game mode file stored in the resource entry at +0x78.
     int coreMode = 0;
     std::uintptr_t modeId = 0;
     if (!Read(modeObject + 8, coreMode) || !Read(modeObject + 0x2D0, modeId)) return false;
     if (!modeId) return true;
     std::string identifier;
     if (!ReadName(modeId, identifier)) return false;
-    for (char& c : identifier)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    if (identifier.compare(0, 3, "qc_") == 0) identifier.erase(0, 3);
 
     struct ModeName {
         const char* name;
@@ -237,12 +250,23 @@ bool ReadRace(std::uintptr_t base, std::uintptr_t menu, Snapshot& out) {
         {"folkracing", 7}, {"folkrace", 7}, {"timetrial", 8}, {"teamderby", 9},
         {"teamdeathmatch", 10},
     };
-    for (const auto& known : modeNames) {
-        if (identifier == known.name) {
-            out.mode = known.mode;
-            break;
-        }
+    auto find = [&](std::string name) {
+        for (char& c : name)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (name.compare(0, 3, "qc_") == 0) name.erase(0, 3);
+        for (const auto& known : modeNames)
+            if (name == known.name) return known.mode;
+        return -1;
+    };
+    std::string path;
+    if (ReadName(entry + 0x78, path) && !path.empty()) {
+        const auto slash = path.find_last_of("/\\");
+        std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+        const auto dot = file.find('.');
+        if (dot != std::string::npos) file.erase(dot);
+        out.mode = find(file);
     }
+    if (out.mode < 0) out.mode = find(identifier);
     const bool racing = out.mode == 0 || (out.mode >= 4 && out.mode <= 8);
     if (racing && coreMode != 1) out.mode = -1;
 
@@ -382,6 +406,70 @@ bool DecodeScoring(std::uintptr_t event, Hit& hit) {
     hit.weight = static_cast<float>(1 + std::clamp(magnitude, 0, 3));
     if (hit.wreck) hit.weight = 5;
     hit.damageKind = DamageKind::Credit;
+    return true;
+}
+
+std::vector<Contact> ReadContacts(std::uintptr_t base, std::uintptr_t car, int local) {
+    std::vector<Contact> contacts;
+    constexpr std::size_t kSize = 0x1E0;
+    constexpr std::uintptr_t kIndex = 0x9F02C8;
+    std::array<std::uintptr_t, 2> list{};
+    if (!car || local < 0 || local >= kDrivers || !Read(car + 0x9F0290, list)) return contacts;
+    if (!list[0] || list[1] <= list[0] || (list[1] - list[0]) % kSize) return contacts;
+    const std::size_t count = std::min<std::size_t>((list[1] - list[0]) / kSize, 256);
+
+    std::uintptr_t cars = 0;
+    int owner = -1;
+    if (!Read(base + kCars, cars) || !cars || !Read(car + kIndex, owner) || owner < 0 || owner >= kDrivers ||
+        Car(cars, owner, false) != car)
+        return contacts;
+
+    std::vector<unsigned char> data(count * kSize);
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(list[0]), data.data(),
+                           data.size(), &read) || read != data.size())
+        return contacts;
+
+    std::array<float, kDrivers> strongest{};
+    std::array<int, kDrivers> slot{};
+    slot.fill(-1);
+    for (std::size_t i = 0; i < count; ++i) {
+        const unsigned char* c = data.data() + i * kSize;
+        if (!c[0x1D8]) continue;
+        const auto body = Value<std::uintptr_t>(c, 0x58);
+        const auto otherBody = Value<std::uintptr_t>(c, 0x1C0);
+        std::uintptr_t bodyCar = 0, otherCar = 0;
+        int other = -1;
+        if (!body || !otherBody || !Read(body + 0x1C0, bodyCar) || bodyCar == car ||
+            !Read(otherBody + 0x1C0, otherCar) || !otherCar || otherCar == car ||
+            !Read(otherCar + kIndex, other) || other < 0 || other >= kDrivers || other == owner)
+            continue;
+        if (owner != local && other != local) continue;
+        if (Car(cars, other, false) != otherCar) continue;
+        float impulse = std::fabs(Value<float>(c, 0x40));
+        const float own = Value<float>(c, 0x190);
+        const float theirs = Value<float>(c, 0x194);
+        if (!std::isfinite(own) || !std::isfinite(theirs)) continue;
+        if (!std::isfinite(impulse)) impulse = 0;
+        const Contact contact = owner == local ? Contact{other, theirs, own} : Contact{owner, own, theirs};
+        const int index = contact.other;
+        if (slot[index] < 0) {
+            slot[index] = static_cast<int>(contacts.size());
+            contacts.push_back(contact);
+            strongest[index] = impulse;
+        } else if (impulse > strongest[index]) {
+            contacts[slot[index]] = contact;
+            strongest[index] = impulse;
+        }
+    }
+    return contacts;
+}
+
+bool DecodeWreck(std::uintptr_t type, std::uintptr_t attacker, std::uintptr_t victim, Hit& hit) {
+    unsigned char a = 255, v = 255;
+    if ((type & 0xFF) != 0 || !Read(attacker, a) || !Read(victim, v)) return false;
+    if (a >= kDrivers || v >= kDrivers || a == v) return false;
+    hit = {a, v, 0, true, false, DamageKind::None, 0};
     return true;
 }
 

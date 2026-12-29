@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
         CHECK(game::VerifyCode(base));
         CHECK(game::VerifyMenuCode(base));
         CHECK(game::VerifyMinimapCode(base));
+        CHECK(game::VerifyClientCode(base));
         image[game::kTagCall] = 0x90;
         CHECK(!game::VerifyCode(base));
         image[game::kTagCall] = 0xE8;
@@ -129,6 +130,7 @@ int main(int argc, char** argv) {
     Put<std::uint32_t>(manager + 0x16C8, 7);
 
     std::array<std::uintptr_t, 3> infos{};
+    std::array<std::uintptr_t, 3> carAddresses{};
     for (int i = 0; i < kDrivers; ++i) {
         const auto record = manager + 0x200 + i * 0xD8;
         Put<unsigned char>(record, 255);
@@ -144,9 +146,13 @@ int main(int argc, char** argv) {
 
         const auto holder = memory.Allocate(0x40);
         // Car positions are at a large offset; reserve and commit only the required page.
-        auto* car = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        auto* car = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x9F1000, MEM_RESERVE, PAGE_NOACCESS));
         CHECK(car != nullptr);
+        CHECK(VirtualAlloc(car, 0x2000, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+        CHECK(VirtualAlloc(car + 0x9F0000, 0x1000, MEM_COMMIT, PAGE_READWRITE) != nullptr);
         const auto carAddress = reinterpret_cast<std::uintptr_t>(car);
+        carAddresses[i] = carAddress;
+        Put<int>(carAddress + 0x9F02C8, i);
         Put<std::array<float, 3>>(carAddress + 0xF80, {static_cast<float>(i * 3), static_cast<float>(i * 4), 0.0f});
         infos[i] = memory.Allocate(0x400);
         Put(holder, carAddress);
@@ -221,6 +227,35 @@ int main(int argc, char** argv) {
         Tracker tracker(config);
         tracker.Update(s);
         CHECK(!tracker.Race().active);
+    }
+    {
+        // The game gives every racing mode the same id, so the file name decides.
+        const auto path = table + 0xC0 + 0x78;
+        for (const auto& test : modeCases) {
+            if (test.expected < 0) continue;
+            Name(modeIdRecord, test.racing ? "bangerrace" : "derby", memory);
+            Name(path - 8, std::string("data/property/gamemode/") + test.identifier + ".gmde", memory);
+            Put<int>(mode + 8, test.core);
+            CHECK(game::ReadRace(base, menu, s) && s.active);
+            CHECK(s.mode == test.expected && s.teams == (test.expected == 6));
+        }
+        Put<int>(mode + 8, 1);
+        Name(modeIdRecord, "bangerrace", memory);
+        Name(path - 8, "data\\property\\gamemode\\QC_Gauntlet.gmde", memory);
+        Put<unsigned char>(manager + 0x200 + 1, 0);
+        Put<unsigned char>(manager + 0x200 + 0xD8 + 1, 0);
+        Put<unsigned char>(manager + 0x200 + 2 * 0xD8 + 1, 1);
+        CHECK(game::ReadRace(base, menu, s) && s.mode == 6 && s.teams);
+        Tracker tracker;
+        tracker.Update(s);
+        tracker.Record({1, 0, 5, false, true});
+        CHECK(tracker.Rivals().empty()); // Teammates are ignored.
+        tracker.Record({2, 0, 5, false, true});
+        CHECK(tracker.Rivals().size() == 1 && tracker.Rivals()[0].index == 2);
+        for (int i = 0; i < 3; ++i) Put<unsigned char>(manager + 0x200 + i * 0xD8 + 1, 255);
+        Name(path - 8, "data/property/gamemode/custom.gmde", memory);
+        CHECK(game::ReadRace(base, menu, s) && s.active && s.mode == 0);
+        std::memset(reinterpret_cast<void*>(path), 0, 0x20);
     }
     Put<std::uintptr_t>(mode + 0x2D0, 0);
     CHECK(game::ReadRace(base, menu, s) && !s.active);
@@ -361,6 +396,59 @@ int main(int argc, char** argv) {
     Put<int>(scoring, 0);
     Put<unsigned char>(scoring + 13, 2);
     CHECK(!game::DecodeScoring(scoring, hit));
+
+    {
+        std::array<std::uintptr_t, 3> bodies{};
+        for (int i = 0; i < 3; ++i) {
+            bodies[i] = memory.Allocate(0x200);
+            Put(bodies[i] + 0x1C0, carAddresses[i]);
+        }
+        const auto list = memory.Allocate(0x1E0 * 4);
+        auto add = [&](int n, int other, float impulse, float own, float theirs, bool isCar = true) {
+            const auto c = list + n * 0x1E0;
+            Put(c + 0x58, bodies[other]);
+            Put(c + 0x1C0, bodies[other]);
+            Put<float>(c + 0x40, impulse);
+            Put<float>(c + 0x190, own);
+            Put<float>(c + 0x194, theirs);
+            Put<unsigned char>(c + 0x1D8, isCar ? 1 : 0);
+        };
+        auto use = [&](int car, int count) {
+            Put(carAddresses[car] + 0x9F0290, list);
+            Put(carAddresses[car] + 0x9F0298, list + count * 0x1E0);
+        };
+        CHECK(game::ReadContacts(base, carAddresses[0], 0).empty());
+        add(0, 1, 5, 1, 2);
+        add(1, 1, 50, 3, 9);
+        add(2, 2, 50, 3, 9, false);
+        add(3, 0, 50, 3, 9);
+        use(0, 4);
+        auto contacts = game::ReadContacts(base, carAddresses[0], 0);
+        CHECK(contacts.size() == 1 && contacts[0].other == 1);
+        CHECK(contacts[0].momentum == 9 && contacts[0].ownMomentum == 3);
+
+        add(0, 0, 20, 7, 2);
+        add(1, 2, 20, 7, 2);
+        use(1, 2);
+        contacts = game::ReadContacts(base, carAddresses[1], 0);
+        CHECK(contacts.size() == 1 && contacts[0].other == 1);
+        CHECK(contacts[0].momentum == 7 && contacts[0].ownMomentum == 2);
+
+        Put<int>(carAddresses[1] + 0x9F02C8, 2);
+        CHECK(game::ReadContacts(base, carAddresses[1], 0).empty());
+        Put<int>(carAddresses[1] + 0x9F02C8, 1);
+        Put(carAddresses[0] + 0x9F0298, list + 0x10);
+        CHECK(game::ReadContacts(base, carAddresses[0], 0).empty());
+
+        unsigned char attacker = 2, victim = 0;
+        const auto a = reinterpret_cast<std::uintptr_t>(&attacker);
+        const auto v = reinterpret_cast<std::uintptr_t>(&victim);
+        CHECK(game::DecodeWreck(0x1200, a, v, hit) && hit.wreck && !hit.count);
+        CHECK(hit.attacker == 2 && hit.victim == 0 && hit.damageKind == DamageKind::None);
+        CHECK(!game::DecodeWreck(1, a, v, hit));
+        attacker = 255;
+        CHECK(!game::DecodeWreck(0, a, v, hit));
+    }
 
     CHECK(game::ChooseMarker(1, 4) == 4);
     game::markerContext = {};

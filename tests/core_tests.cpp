@@ -341,6 +341,7 @@ int main(int argc, char** argv) {
         CHECK(std::abs(results.rivals[0].receivedDamage - 10) < 0.01f);
         CHECK(std::abs(results.rivals[0].dealtDamage - 6) < 0.01f);
         CHECK(std::abs(t.Rivals()[0].progress - 6) < 0.01f);
+        CHECK(t.Rivals()[0].taken == 0); // The hit that selected the rival does not count.
         t.Record(credit(6, 5));
         s.time += 100;
         s.drivers[5].health = 0.8f;
@@ -352,6 +353,98 @@ int main(int argc, char** argv) {
         s.drivers[5].health = 0.6f;
         t.Update(s);
         CHECK(t.Completed(5));
+    }
+    {
+        // Online clients infer hits from their own car contacts and lost health.
+        Tracker t;
+        ClientHits client;
+        auto s = Race(true);
+        std::vector<Hit> hits;
+        auto step = [&](int ms) {
+            s.time += ms;
+            t.Update(s);
+            hits = client.Update(s);
+            t.BeginBatch();
+            for (const auto& h : hits) t.Record(h);
+            t.EndBatch();
+        };
+        step(0);
+        Hit scoring{0, 3, 2, false, true, DamageKind::Credit, 0};
+        CHECK(client.Scoring(scoring, 0, s.time) && scoring.count); // Fallback before any contact.
+        step(2000);
+
+        // Damage without a contact is ignored.
+        s.drivers[0].health = 0.95f;
+        step(100);
+        step(1000);
+        CHECK(hits.empty() && Count(t, false) == 0);
+
+        // A contact without damage is ignored.
+        client.Observe({2, 8, 1}, s.time);
+        step(100);
+        step(1500);
+        CHECK(hits.empty() && Count(t, false) == 0);
+
+        client.Observe({4, 10, 1}, s.time);
+        s.drivers[0].health = 0.85f;
+        step(16);
+        CHECK(hits.empty());
+        s.drivers[0].health = 0.75f;
+        step(100);
+        CHECK(hits.empty());
+        step(100);
+        CHECK(hits.size() == 1 && hits[0].attacker == 4 && hits[0].victim == 0 && hits[0].count);
+        CHECK(std::abs(hits[0].damage - 20) < 0.01f && hits[0].damageKind == DamageKind::Estimated);
+        CHECK(Has(t, 4, false) && t.Rivals()[0].received == 1 && t.Rivals()[0].taken == 0);
+
+        // The rest of the same crash is not a new hit and does not fail the rival.
+        s.drivers[0].health = 0.5f;
+        step(100);
+        CHECK(hits.size() == 1 && !hits[0].count && hits[0].remainder);
+        CHECK(Has(t, 4, false) && t.Rivals()[0].taken == 0 && t.Rivals()[0].received == 1);
+        CHECK(t.Results().rivals[0].estimated && std::abs(t.Results().rivals[0].receivedDamage - 45) < 0.01f);
+
+        scoring = {0, 4, 2, false, true, DamageKind::Credit, 0};
+        CHECK(!client.Scoring(scoring, 0, s.time));
+        scoring = {0, 4, 5, true, true, DamageKind::Credit, 0};
+        CHECK(client.Scoring(scoring, 0, s.time) && !scoring.count && scoring.damageKind == DamageKind::None);
+
+        // Health lost just before the contact is seen still belongs to it.
+        step(2000);
+        s.drivers[4].health = 0.9f;
+        step(16);
+        client.Observe({4, 1, 12}, s.time + 16);
+        step(16);
+        step(200);
+        CHECK(hits.size() == 1 && hits[0].attacker == 0 && hits[0].victim == 4 && hits[0].count);
+        CHECK(std::abs(t.Rivals()[0].progress - 10) < 0.01f);
+
+        // A slow contact reports damage without counting as a hit.
+        step(2000);
+        client.Observe({6, 1, 1}, s.time);
+        s.drivers[0].health = 0.45f;
+        step(16);
+        step(200);
+        CHECK(hits.size() == 1 && hits[0].attacker == 6 && !hits[0].count);
+        CHECK(!Has(t, 6, false));
+
+        // A later crash with the rival counts toward failure.
+        step(2000);
+        client.Observe({4, 10, 1}, s.time);
+        s.drivers[0].health = 0.2f;
+        step(16);
+        step(200);
+        CHECK(t.Failed(4));
+
+        client.Reset();
+        CHECK(!client.Seen());
+        for (auto& d : s.drivers) d.health = -1;
+        client.Update(s);
+        client.Observe({7, 6, 0}, s.time);
+        client.Update(s);
+        s.time += 200;
+        hits = client.Update(s);
+        CHECK(hits.size() == 1 && hits[0].attacker == 7 && hits[0].count);
     }
     {
         // Rivals outside the camera view are still listed and announced.
