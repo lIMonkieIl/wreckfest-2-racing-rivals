@@ -1,0 +1,103 @@
+RACING RIVALS 1.0.0 FOR WRECKFEST 2 - INSTALLATION
+==================================================
+
+This is an unofficial modification. It is not made, endorsed or supported by THQ Nordic.
+
+You can install and update Racing Rivals manually or with the optional installation script.
+Download new versions from the Racing Rivals page on Nexus Mods or from https://github.com/lIMonkieIl/wreckfest-2-racing-rivals/releases. Racing Rivals does not update itself.
+
+Before starting, close Wreckfest 2 completely. In Steam, right-click Wreckfest 2 and select Manage > Browse local files. The folder that opens contains Wreckfest2.exe. These instructions call it the "game folder". Its usual location is:
+
+    C:\Program Files (x86)\Steam\steamapps\common\Wreckfest 2
+
+Right-click the downloaded ZIP and select Extract All. Extract it to a separate folder, such as your Downloads folder. The extracted folder contains these instructions and a folder named "Copy into game folder".
+
+To use the optional script, follow "OPTIONAL INSTALLATION SCRIPT" below.
+For manual installation:
+- If you already have Racing Rivals in plugins\RacingRivals, follow "UPDATING".
+- Otherwise, follow "NEW INSTALLATION".
+
+After installation, the files should be here:
+
+    Wreckfest 2\
+        Wreckfest2.exe
+        version.dll
+        plugins\
+            RacingRivals\
+                RacingRivals.asi
+                RacingRivals.ini
+                licenses\
+                ManualRivals.txt          (created when you save a manual rival)
+                RacingRivals.log          (created when the game runs)
+                RacingRivals.previous.log (created when the game runs again)
+
+Racing Rivals does not appear in the game's official Mods screen. Use the plugins folder shown above.
+
+
+OPTIONAL INSTALLATION SCRIPT
+----------------------------
+
+1. Close Wreckfest 2.
+2. Extract the entire ZIP into a separate folder.
+3. Double-click "Install Racing Rivals.bat". Keep it in the same folder as "Install-RacingRivals.ps1" and "Copy into game folder".
+4. Paste the path of the game folder containing Wreckfest2.exe and press Enter.
+5. Check the displayed location and enter Y to continue.
+
+The script installs Racing Rivals into plugins\RacingRivals and installs version.dll if needed.
+It also works for updates: it replaces the plugin and keeps your existing settings and saved rivals.
+If Windows denies access, right-click "Install Racing Rivals.bat" and select Run as administrator.
+The installation scripts stay in the extracted download folder. Do not copy them into the game folder.
+
+
+NEW INSTALLATION
+----------------
+
+1. In the game folder, create a folder named "plugins" if it does not already exist. If it exists, keep the files already inside it.
+2. Copy the "RacingRivals" folder from the extracted "Copy into game folder\plugins" folder into the game's "plugins" folder.
+3. Check that Wreckfest 2\plugins\RacingRivals\RacingRivals.asi exists.
+4. Install the loader:
+   - If the game folder has no version.dll, copy version.dll from "Copy into game folder" into the game folder, beside Wreckfest2.exe.
+   - If the game folder already has version.dll, right-click it and select Properties > Details. If the product name is Ultimate-ASI-Loader, keep the existing file. If it is a different file, stop and check which mod installed it. Keep that file until the conflict is resolved.
+5. Set the game's graphics API to Direct3D 12. No telemetry settings are needed.
+6. Start Wreckfest 2 from Steam. "Racing Rivals Successfully loaded" appears at the main menu. Open the game's Settings and choose RACING RIVALS to change settings. Press Ctrl+Shift+V in a race to choose rivals or move the rival panel.
+
+If Windows asks for administrator permission to copy files into Program Files, approve the copy. Leave INSTALL.txt, README.md, and FILES.txt in the extracted download folder.
+
+
+UPDATING
+--------
+
+You can also extract the new download and run its "Install Racing Rivals.bat".
+To update manually:
+
+1. Close Wreckfest 2.
+2. Download the new ZIP manually from Nexus Mods or GitHub and extract it.
+3. Optionally, copy plugins\RacingRivals\RacingRivals.ini and ManualRivals.txt to your Desktop as a backup.
+4. Copy only RacingRivals.asi from the new download's "Copy into game folder\plugins\RacingRivals" into the game's plugins\RacingRivals folder, and replace the existing file.
+5. Optionally, copy the new licenses folder into plugins\RacingRivals, replacing the existing license files.
+6. Keep your existing plugins\RacingRivals\RacingRivals.ini and ManualRivals.txt, and the existing version.dll in the game folder.
+7. Start Wreckfest 2 from Steam.
+
+New settings use their default values when they are absent from an existing RacingRivals.ini. Changing a setting in Settings > RACING RIVALS adds the new settings to your file.
+
+
+UNINSTALLING
+------------
+
+1. Close Wreckfest 2.
+2. To keep your settings and saved rivals for a later reinstall, copy plugins\RacingRivals\RacingRivals.ini and ManualRivals.txt somewhere outside the game folder.
+3. Delete the game's plugins\RacingRivals folder. This removes the plugin, settings, saved rivals, licenses, and logs.
+4. Delete the plugins folder only if it is empty. Keep it if other mods use it.
+5. Delete version.dll from the game folder only if you installed it for Racing Rivals and no other mod uses it. Other mods may place .asi files in the game folder or in the plugins, scripts, or update folders.
+6. If Racing Rivals created logs in %LOCALAPPDATA%\RacingRivals because the plugin folder was not writable, you can delete those logs.
+
+
+TROUBLESHOOTING
+---------------
+
+- If plugins\RacingRivals\RacingRivals.log does not appear, check that version.dll is beside Wreckfest2.exe and RacingRivals.asi is in Wreckfest 2\plugins\RacingRivals. Also check %LOCALAPPDATA%\RacingRivals for a fallback log.
+- An older Ultimate ASI Loader may not load plugins from subfolders. If you use an older loader, back it up and replace it with the included version.dll. If a loader configuration file (global.ini or version.ini) sets LoadRecursively=0 or LoadPlugins=0, change that setting to 1.
+- If nothing appears during a race, check that the game uses Direct3D 12 and that the race mode is enabled, and read plugins\RacingRivals\RacingRivals.log.
+- If the startup notice says Racing Rivals Failed to load, read the reason on the notice and in RacingRivals.log.
+- If the RACING RIVALS tab is missing from the game's Settings, press Ctrl+Shift+V. A Settings tab appears there when the RACING RIVALS tab cannot be added. Read RacingRivals.log for the reason.
+- See README.md for compatibility, controls, and features.
